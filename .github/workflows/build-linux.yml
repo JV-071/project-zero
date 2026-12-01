@@ -149,6 +149,57 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir out/build/linux-x64 --output-on-failure --timeout 120
 
+      # Pacote para rodar em outro Linux: o client, só as bibliotecas do Qt que ele e os
+      # plugins usam (lista tirada pelo ldd), os plugins e os módulos QML do Qt, e um
+      # client.sh que aponta para a pasta lib. Mesmo conteúdo do pacote do Windows.
+      - name: Montar o pacote para Linux
+        run: |
+          qt="$RUNNER_TEMP/qt/$QT_VERSION/gcc_64"
+          dist=dist/client
+          mkdir -p "$dist/lib"
+          cp client_app "$dist/"
+          cp -a "$qt/plugins" "$qt/qml" "$dist/"
+          printf '[Paths]\nPrefix=.\nPlugins=plugins\nQmlImports=qml\n' > "$dist/qt.conf"
+          cp client/config/local.example.ini "$dist/client.ini"
+          { find "$qt/plugins" "$qt/qml" -name '*.so' -type f; echo client_app; } \
+            | LD_LIBRARY_PATH="$qt/lib" xargs ldd 2>/dev/null \
+            | awk '$2 == "=>" && $3 ~ /^\// {print $3}' | grep "^$qt/lib/" | sort -u \
+            | xargs -I{} cp -L {} "$dist/lib/"
+          cat > "$dist/client.sh" <<'EOF'
+          #!/bin/sh
+          here=$(cd "$(dirname "$0")" && pwd)
+          export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$here/client_app" "$@"
+          EOF
+          chmod +x "$dist/client.sh" "$dist/client_app"
+          ls "$dist/lib" | wc -l
+          du -sh "$dist" "$dist"/*
+
+      # Prova de que o pacote basta sozinho: esconde o Qt baixado e abre o client por
+      # 15 s sem tela. Ainda aberto no fim (código 124) = carregou.
+      - name: Conferir o pacote sem o Qt baixado
+        run: |
+          mv "$RUNNER_TEMP/qt" "$RUNNER_TEMP/qt.escondido"
+          trap 'mv "$RUNNER_TEMP/qt.escondido" "$RUNNER_TEMP/qt"' EXIT
+          set +e
+          QT_QPA_PLATFORM=offscreen timeout 15 dist/client/client.sh
+          code=$?
+          set -e
+          echo "código de saída: $code"
+          [ -f dist/client/debug.log ] && tail -n 40 dist/client/debug.log && rm dist/client/debug.log
+          [ "$code" -eq 124 ]
+
+      - name: Compactar o pacote
+        run: tar -C dist -czf client-linux-x64.tar.gz client && ls -lh client-linux-x64.tar.gz
+
+      - name: Guardar o pacote para baixar
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-linux-x64-${{ github.sha }}
+          path: client-linux-x64.tar.gz
+          compression-level: 0
+          retention-days: 14
+
       - name: Juntar os registros das bibliotecas
         if: failure()
         run: |
