@@ -1,0 +1,105 @@
+# Compila o client no Windows (MSVC + vcpkg + Qt 6.11.1), roda os testes e guarda o client pronto.
+#
+# A primeira execução é lenta (1 a 3 horas): o vcpkg compila o Qt e as outras bibliotecas.
+# O resultado fica guardado no cache do GitHub, e as próximas execuções levam poucos minutos.
+# O cache some se ficar 7 dias sem uso; aí a próxima execução volta a ser lenta uma vez.
+
+name: Build (Windows)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md", ".github/instructions/**", ".github/prompts/**"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md", ".github/instructions/**", ".github/prompts/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Mesmo commit do "builtin-baseline" do vcpkg.json (é ele que fixa o Qt em 6.11.1).
+  VCPKG_COMMIT: fa8cecf91d7f31a1715a7a6524f208897ffb33ce
+  VCPKG_ROOT: C:\vcpkg-pz
+  VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-cache
+  VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v7
+
+      - name: Baixar o vcpkg no commit do baseline
+        shell: pwsh
+        run: |
+          git clone --quiet https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+          git -C $env:VCPKG_ROOT checkout --quiet $env:VCPKG_COMMIT
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+      - name: Restaurar as bibliotecas já compiladas (cache)
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-windows-2025-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-windows-2025-
+
+      - name: Achar o Visual Studio (compilador MSVC)
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio com MSVC não encontrado no runner" }
+          "VSDIR=$vs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configurar e compilar
+        shell: cmd
+        run: |
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake --preset windows-x64 || exit /b 1
+          cmake --build --preset windows-x64 || exit /b 1
+
+      # Guarda o cache mesmo se a compilação do projeto falhar: assim o Qt não é recompilado na próxima vez.
+      - name: Guardar as bibliotecas compiladas (cache)
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-windows-2025-${{ hashFiles('vcpkg.json') }}
+
+      - name: Montar o pacote do client
+        shell: pwsh
+        run: |
+          $dist = "dist\client"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item client_app.exe, *.dll, qt.conf $dist
+          Copy-Item plugins, qml $dist -Recurse
+          Copy-Item client\config\local.example.ini "$dist\client.ini"
+
+      - name: Enviar o client como artefato
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-windows-x64-${{ github.sha }}
+          path: dist/client
+          retention-days: 14
+
+      - name: Rodar os testes
+        shell: cmd
+        run: ctest --preset windows-x64
+
+      - name: Guardar o log dos testes se falharem
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-log-${{ github.sha }}
+          path: out/build/windows-x64/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
