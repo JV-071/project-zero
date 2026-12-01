@@ -30,6 +30,12 @@ env:
   # Mesmo commit do "builtin-baseline" do vcpkg.json (é ele que fixa o Qt em 6.11.1).
   VCPKG_COMMIT: fa8cecf91d7f31a1715a7a6524f208897ffb33ce
   VCPKG_ROOT: C:\vcpkg-pz
+  # Só a versão final (release) das bibliotecas: o client é compilado em Release e nunca usa a de depuração.
+  # Corta o tempo de compilar o Qt e o tamanho do cache pela metade.
+  VCPKG_TRIPLET: x64-windows-release
+  # Pasta curta para compilar as bibliotecas: dentro do projeto o caminho de um arquivo do Qt chegou a 216
+  # caracteres e o MSVC falhou (C1083 "Cannot open compiler generated file").
+  VCPKG_BUILDTREES: C:\b
   VCPKG_BINARY_SOURCES: clear;files,C:\pz-cache\vcpkg,readwrite
   SCCACHE_DIR: C:\pz-cache\sccache
   SCCACHE_CACHE_SIZE: 2G
@@ -81,8 +87,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: C:\pz-cache\vcpkg
-          key: vcpkg-windows-2025-msvc${{ steps.msvc.outputs.version }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: vcpkg-windows-2025-
+          key: vcpkg-windows-2025-${{ env.VCPKG_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-windows-2025-${{ env.VCPKG_TRIPLET }}-
 
       - name: Restaurar o código já compilado (cache 2)
         id: objects-cache
@@ -97,7 +103,9 @@ jobs:
         run: |
           call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
           rem O projeto nao usa modulos C++; sem desligar a busca, o sccache recusa guardar os arquivos.
-          cmake --preset windows-x64 -DVCPKG_INSTALL_OPTIONS=--clean-after-build -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+          cmake --preset windows-x64 -DCMAKE_CXX_SCAN_FOR_MODULES=OFF ^
+            -DVCPKG_TARGET_TRIPLET=%VCPKG_TRIPLET% -DVCPKG_HOST_TRIPLET=%VCPKG_TRIPLET% ^
+            "-DVCPKG_INSTALL_OPTIONS=--clean-after-build;--x-buildtrees-root=%VCPKG_BUILDTREES%"
 
       # Guarda as bibliotecas logo depois de instaladas, mesmo se o resto falhar: o Qt não é recompilado.
       - name: Guardar as bibliotecas compiladas (cache 1)
@@ -152,9 +160,9 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          if (Test-Path "$env:VCPKG_ROOT\buildtrees") {
-            Get-ChildItem "$env:VCPKG_ROOT\buildtrees" -Recurse -Filter *.log | ForEach-Object {
-              $dest = Join-Path diagnostics\vcpkg $_.FullName.Substring("$env:VCPKG_ROOT\buildtrees".Length)
+          if (Test-Path $env:VCPKG_BUILDTREES) {
+            Get-ChildItem $env:VCPKG_BUILDTREES -Recurse -Filter *.log | ForEach-Object {
+              $dest = Join-Path diagnostics\vcpkg $_.FullName.Substring($env:VCPKG_BUILDTREES.Length)
               New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
               Copy-Item $_.FullName $dest
             }
