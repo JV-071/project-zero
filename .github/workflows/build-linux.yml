@@ -1,0 +1,163 @@
+# Compila o client no Linux (GCC 14 + Qt 6.11.1 oficial + vcpkg) e roda os testes.
+#
+# No Linux o Qt não é compilado: vem pronto do instalador oficial da Qt (aqtinstall), na mesma versão
+# 6.11.1 que o vcpkg.json fixa para o Windows. As outras bibliotecas (fmt, spdlog, protobuf, OpenSSL,
+# zlib, liblzma, GoogleTest) vêm do vcpkg no mesmo commit do Windows, a partir de uma cópia do
+# vcpkg.json sem os pacotes do Qt (gerada aqui, para continuar igual ao arquivo do projeto).
+#
+# Três caches: Qt baixado, bibliotecas do vcpkg (chave com a versão do GCC) e código do projeto (sccache,
+# rotativo; o workflow "Cache retention" apaga as cópias velhas).
+
+name: Build (Linux)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md", ".github/instructions/**", ".github/prompts/**"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md", ".github/instructions/**", ".github/prompts/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  QT_VERSION: 6.11.1
+  AQTINSTALL_VERSION: 3.3.0
+  VCPKG_COMMIT: fa8cecf91d7f31a1715a7a6524f208897ffb33ce
+  VCPKG_ROOT: /home/runner/vcpkg-pz
+  VCPKG_BINARY_SOURCES: clear;files,/home/runner/pz-cache/vcpkg,readwrite
+  SCCACHE_DIR: /home/runner/pz-cache/sccache
+  SCCACHE_CACHE_SIZE: 1G
+  SCCACHE_BASEDIRS: ${{ github.workspace }}
+  CC: gcc-14
+  CXX: g++-14
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v7
+
+      - name: Instalar pacotes do sistema
+        id: system
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+            libfontconfig1-dev libfreetype-dev libdbus-1-dev
+          mkdir -p /home/runner/pz-cache/vcpkg /home/runner/pz-cache/sccache diagnostics
+          echo "gcc=$($CXX -dumpfullversion)" >> "$GITHUB_OUTPUT"
+          { echo "GCC $($CXX -dumpfullversion)"; cmake --version | head -1; } | tee diagnostics/environment.txt
+
+      - name: Restaurar o Qt baixado
+        id: qt-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/qt
+          key: qt-${{ env.QT_VERSION }}-linux_gcc_64-qt5compat-aqt${{ env.AQTINSTALL_VERSION }}
+
+      - name: Baixar o Qt oficial
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        run: |
+          pipx run --spec "aqtinstall==$AQTINSTALL_VERSION" aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 \
+            -m qt5compat -O "$RUNNER_TEMP/qt"
+
+      - name: Baixar o vcpkg e montar a lista de bibliotecas sem o Qt
+        run: |
+          git clone --quiet https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout --quiet "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p .ci/vcpkg-linux
+          jq 'del(.dependencies[] | select((type == "string" and startswith("qt")) or (type == "object" and (.name | startswith("qt")))))' \
+            vcpkg.json > .ci/vcpkg-linux/vcpkg.json
+          cat .ci/vcpkg-linux/vcpkg.json
+
+      - name: Instalar o sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.20.1
+
+      - name: Restaurar as bibliotecas já compiladas (cache)
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/pz-cache/vcpkg
+          key: vcpkg-ubuntu-24.04-gcc${{ steps.system.outputs.gcc }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-ubuntu-24.04-
+
+      - name: Restaurar o código já compilado (cache)
+        id: objects-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/pz-cache/sccache
+          key: objects-ubuntu-24.04-gcc${{ steps.system.outputs.gcc }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: objects-ubuntu-24.04-gcc${{ steps.system.outputs.gcc }}-${{ hashFiles('vcpkg.json') }}-
+
+      - name: Configurar
+        run: |
+          cmake -S . -B out/build/linux-x64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/qt/$QT_VERSION/gcc_64" \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="$GITHUB_WORKSPACE/.ci/vcpkg-linux" \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DVCPKG_INSTALL_OPTIONS=--clean-after-build
+
+      - name: Guardar as bibliotecas compiladas (cache)
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /home/runner/pz-cache/vcpkg
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Compilar
+        run: cmake --build out/build/linux-x64 -- -k 0
+
+      - name: Estatística do cache de código
+        if: always()
+        run: |
+          sccache --show-stats 2>&1 | tee diagnostics/compiler-cache.txt
+          sccache --stop-server >/dev/null 2>&1 || true
+
+      - name: Guardar o código compilado (cache)
+        if: always() && steps.objects-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: /home/runner/pz-cache/sccache
+          key: ${{ steps.objects-cache.outputs.cache-primary-key }}
+
+      - name: Rodar os testes
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir out/build/linux-x64 --output-on-failure --timeout 120
+
+      - name: Juntar os registros das bibliotecas
+        if: failure()
+        run: |
+          if [ -d "$VCPKG_ROOT/buildtrees" ]; then
+            cd "$VCPKG_ROOT/buildtrees" && find . -name '*.log' -exec cp --parents {} "$GITHUB_WORKSPACE/diagnostics/" \;
+          fi
+
+      - name: Guardar os registros se algo falhar
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics-linux-${{ github.sha }}
+          path: |
+            diagnostics/
+            out/build/linux-x64/CMakeCache.txt
+            out/build/linux-x64/CMakeFiles/CMakeConfigureLog.yaml
+            out/build/linux-x64/vcpkg-manifest-install.log
+            out/build/linux-x64/Testing/Temporary/*.log
+          if-no-files-found: ignore
+          retention-days: 14

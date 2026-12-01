@@ -1,8 +1,12 @@
 # Compila o client no Windows (MSVC + vcpkg + Qt 6.11.1), roda os testes e guarda o client pronto.
 #
-# A primeira execução é lenta (1 a 3 horas): o vcpkg compila o Qt e as outras bibliotecas.
-# O resultado fica guardado no cache do GitHub, e as próximas execuções levam poucos minutos.
-# O cache some se ficar 7 dias sem uso; aí a próxima execução volta a ser lenta uma vez.
+# Dois caches deixam as execuções rápidas:
+#  1. bibliotecas (vcpkg): o Qt e as outras dependências são compiladas uma vez (1 a 3 horas) e guardadas.
+#     A chave inclui a versão do compilador: se o GitHub atualizar o MSVC do runner, as bibliotecas são
+#     recompiladas uma vez e guardadas de novo, em vez de serem recompiladas em toda execução.
+#  2. código do projeto (sccache): cada arquivo .cpp compilado fica guardado; só o que mudou é recompilado.
+#     Esse cache é rotativo (uma cópia nova por execução); o workflow "Cache retention" apaga as velhas.
+# Um cache sem uso por 7 dias é apagado pelo GitHub; a execução seguinte volta a ser lenta uma vez.
 
 name: Build (Windows)
 
@@ -14,9 +18,10 @@ on:
     paths-ignore: ["docs/**", "**/*.md", ".github/instructions/**", ".github/prompts/**"]
   workflow_dispatch:
 
+# Pull requests cancelam a execução anterior do mesmo ramo; o main nunca cancela (perderia horas de Qt).
 concurrency:
   group: build-windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -25,8 +30,11 @@ env:
   # Mesmo commit do "builtin-baseline" do vcpkg.json (é ele que fixa o Qt em 6.11.1).
   VCPKG_COMMIT: fa8cecf91d7f31a1715a7a6524f208897ffb33ce
   VCPKG_ROOT: C:\vcpkg-pz
-  VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-cache
-  VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
+  VCPKG_BINARY_SOURCES: clear;files,C:\pz-cache\vcpkg,readwrite
+  SCCACHE_DIR: C:\pz-cache\sccache
+  SCCACHE_CACHE_SIZE: 2G
+  SCCACHE_BASEDIRS: ${{ github.workspace }}
+  CMAKE_CXX_COMPILER_LAUNCHER: sccache
 
 jobs:
   build:
@@ -37,44 +45,81 @@ jobs:
       - name: Baixar o código
         uses: actions/checkout@v7
 
+      - name: Achar o Visual Studio (compilador MSVC)
+        id: msvc
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio com MSVC não encontrado no runner" }
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+          "VSDIR=$vs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          New-Item -ItemType Directory -Force C:\pz-cache\vcpkg, C:\pz-cache\sccache, diagnostics | Out-Null
+          "MSVC $version" | Tee-Object diagnostics\environment.txt
+
       - name: Baixar o vcpkg no commit do baseline
         shell: pwsh
         run: |
           git clone --quiet https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
           git -C $env:VCPKG_ROOT checkout --quiet $env:VCPKG_COMMIT
           & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
 
-      - name: Restaurar as bibliotecas já compiladas (cache)
+      - name: Instalar o sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.20.1
+
+      - name: Restaurar as bibliotecas já compiladas (cache 1)
         id: vcpkg-cache
         uses: actions/cache/restore@v6
         with:
-          path: C:\vcpkg-cache
-          key: vcpkg-windows-2025-${{ hashFiles('vcpkg.json') }}
+          path: C:\pz-cache\vcpkg
+          key: vcpkg-windows-2025-msvc${{ steps.msvc.outputs.version }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: vcpkg-windows-2025-
 
-      - name: Achar o Visual Studio (compilador MSVC)
-        shell: pwsh
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw "Visual Studio com MSVC não encontrado no runner" }
-          "VSDIR=$vs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Restaurar o código já compilado (cache 2)
+        id: objects-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\pz-cache\sccache
+          key: objects-windows-2025-msvc${{ steps.msvc.outputs.version }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: objects-windows-2025-msvc${{ steps.msvc.outputs.version }}-${{ hashFiles('vcpkg.json') }}-
 
-      - name: Configurar e compilar
+      - name: Configurar
         shell: cmd
         run: |
-          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake --preset windows-x64 || exit /b 1
-          cmake --build --preset windows-x64 || exit /b 1
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          cmake --preset windows-x64 -DVCPKG_INSTALL_OPTIONS=--clean-after-build
 
-      # Guarda o cache mesmo se a compilação do projeto falhar: assim o Qt não é recompilado na próxima vez.
-      - name: Guardar as bibliotecas compiladas (cache)
+      # Guarda as bibliotecas logo depois de instaladas, mesmo se o resto falhar: o Qt não é recompilado.
+      - name: Guardar as bibliotecas compiladas (cache 1)
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: C:\vcpkg-cache
-          key: vcpkg-windows-2025-${{ hashFiles('vcpkg.json') }}
+          path: C:\pz-cache\vcpkg
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Compilar
+        shell: cmd
+        run: |
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          cmake --build --preset windows-x64 -- -k 0
+
+      - name: Estatística do cache de código
+        if: always()
+        shell: pwsh
+        run: |
+          sccache --show-stats 2>&1 | Tee-Object diagnostics\compiler-cache.txt
+          sccache --stop-server 2>&1 | Out-Null
+          exit 0
+
+      - name: Guardar o código compilado (cache 2)
+        if: always() && steps.objects-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: C:\pz-cache\sccache
+          key: ${{ steps.objects-cache.outputs.cache-primary-key }}
 
       - name: Montar o pacote do client
         shell: pwsh
@@ -94,12 +139,30 @@ jobs:
 
       - name: Rodar os testes
         shell: cmd
-        run: ctest --preset windows-x64
+        run: ctest --preset windows-x64 --timeout 120
 
-      - name: Guardar o log dos testes se falharem
+      - name: Juntar os registros das bibliotecas
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:VCPKG_ROOT\buildtrees") {
+            Get-ChildItem "$env:VCPKG_ROOT\buildtrees" -Recurse -Filter *.log | ForEach-Object {
+              $dest = Join-Path diagnostics\vcpkg $_.FullName.Substring("$env:VCPKG_ROOT\buildtrees".Length)
+              New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+              Copy-Item $_.FullName $dest
+            }
+          }
+
+      - name: Guardar os registros se algo falhar
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: test-log-${{ github.sha }}
-          path: out/build/windows-x64/Testing/Temporary/LastTest.log
+          name: diagnostics-windows-${{ github.sha }}
+          path: |
+            diagnostics/
+            out/build/windows-x64/CMakeCache.txt
+            out/build/windows-x64/CMakeFiles/CMakeConfigureLog.yaml
+            out/build/windows-x64/vcpkg-manifest-install.log
+            out/build/windows-x64/Testing/Temporary/*.log
           if-no-files-found: ignore
+          retention-days: 14
