@@ -100,9 +100,12 @@ jobs:
           key: objects-ubuntu-24.04-gcc${{ steps.system.outputs.gcc }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: objects-ubuntu-24.04-gcc${{ steps.system.outputs.gcc }}-${{ hashFiles('vcpkg.json') }}-
 
+      # O projeto nao usa modulos C++. Com a busca ligada (padrao do CMake 3.28+ em C++20), o GCC recebe
+      # -fmodules-ts e o sccache recusa guardar o arquivo: medido 72 de 92 arquivos fora do cache.
       - name: Configurar
         run: |
           cmake -S . -B out/build/linux-x64 -G Ninja \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \

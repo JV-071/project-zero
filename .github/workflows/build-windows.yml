@@ -90,7 +90,8 @@ jobs:
         shell: cmd
         run: |
           call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
-          cmake --preset windows-x64 -DVCPKG_INSTALL_OPTIONS=--clean-after-build
+          rem O projeto nao usa modulos C++; sem desligar a busca, o sccache recusa guardar os arquivos.
+          cmake --preset windows-x64 -DVCPKG_INSTALL_OPTIONS=--clean-after-build -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 
       # Guarda as bibliotecas logo depois de instaladas, mesmo se o resto falhar: o Qt não é recompilado.
       - name: Guardar as bibliotecas compiladas (cache 1)
