@@ -61,13 +61,13 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/qt
-          key: qt-${{ env.QT_VERSION }}-linux_gcc_64-qt5compat-aqt${{ env.AQTINSTALL_VERSION }}
+          key: qt-${{ env.QT_VERSION }}-linux_gcc_64-qt5compat-qtshadertools-aqt${{ env.AQTINSTALL_VERSION }}
 
       - name: Baixar o Qt oficial
         if: steps.qt-cache.outputs.cache-hit != 'true'
         run: |
           pipx run --spec "aqtinstall==$AQTINSTALL_VERSION" aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 \
-            -m qt5compat -O "$RUNNER_TEMP/qt"
+            -m qt5compat qtshadertools -O "$RUNNER_TEMP/qt"
 
       - name: Baixar o vcpkg e montar a lista de bibliotecas sem o Qt
         run: |
